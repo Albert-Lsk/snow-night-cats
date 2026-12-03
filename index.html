@@ -1003,7 +1003,7 @@ vec3 render(vec3 ro, vec3 rd){
 void main(){
   setupAnim();
   vec2 frag = gl_FragCoord.xy + uJitter;
-  vec2 uv = (2.0*frag - uRes)/uRes.y;
+  vec2 uv = (2.0*frag - uRes)/min(uRes.x, uRes.y);   // FOV on the short side: portrait phones keep the width
   vec3 ww = normalize(uCamTar - uCamPos);
   vec3 uu = normalize(cross(ww, vec3(0.0,1.0,0.0)));
   vec3 vv = cross(uu, ww);
