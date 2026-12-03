@@ -1,0 +1,1248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>四只猫的雪夜 · 纯代码</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;height:100%;background:#05070c;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
+#cap{position:fixed;left:16px;bottom:14px;color:#cfd8e6;font:13px/1.5 -apple-system,"PingFang SC",sans-serif;opacity:.72;pointer-events:none;letter-spacing:.02em}
+body.render #cap{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap">四只猫的雪夜 · 一个 HTML 文件，0 张贴图，0 个模型 · 拖动转视角，双击回到镜头</div>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+out vec4 outColor;
+uniform vec2 uRes;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec3 uCamTar;
+uniform float uFov;
+uniform float uFocus;
+uniform float uAperture;
+uniform float uSeed;
+uniform vec2 uJitter;
+uniform float uDebug;
+uniform float uDbgLight;
+
+#define PI 3.14159265359
+
+// ---------------- noise ----------------
+float hash11(float p){ p=fract(p*.1031); p*=p+33.33; p*=p+p; return fract(p); }
+float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+vec2 hash22(vec2 p){ vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973)); p3+=dot(p3,p3.yzx+33.33); return fract((p3.xx+p3.yz)*p3.zy); }
+float hash13(vec3 p3){ p3=fract(p3*.1031); p3+=dot(p3,p3.zyx+31.32); return fract((p3.x+p3.y)*p3.z); }
+float vnoise(vec3 x){ vec3 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  float a=hash13(i), b=hash13(i+vec3(1,0,0)), c=hash13(i+vec3(0,1,0)), d=hash13(i+vec3(1,1,0));
+  float e=hash13(i+vec3(0,0,1)), g=hash13(i+vec3(1,0,1)), h=hash13(i+vec3(0,1,1)), k=hash13(i+vec3(1,1,1));
+  return mix(mix(mix(a,b,f.x),mix(c,d,f.x),f.y), mix(mix(e,g,f.x),mix(h,k,f.x),f.y), f.z); }
+float fbm(vec3 p){ float s=0., a=.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.02+vec3(3.1,1.7,5.3); a*=.5; } return s; }
+float vnoise2(vec2 x){ vec2 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y); }
+vec3 srgb(vec3 c){ return pow(c, vec3(2.2)); }
+
+// ---------------- sdf ----------------
+mat2 rot(float a){ float c=cos(a), s=sin(a); return mat2(c,-s,s,c); }
+float smin(float a, float b, float k){ float h=max(k-abs(a-b),0.)/k; return min(a,b)-h*h*k*.25; }
+float smax(float a, float b, float k){ return -smin(-a,-b,k); }
+float sdSphere(vec3 p, float r){ return length(p)-r; }
+float sdEll(vec3 p, vec3 r){ float k0=length(p/r); float k1=length(p/(r*r)); return k0*(k0-1.)/max(k1,1e-6); }
+float sdCap(vec3 p, vec3 a, vec3 b, float r){ vec3 pa=p-a, ba=b-a; float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.); return length(pa-ba*h)-r; }
+float sdCapR(vec3 p, vec3 a, vec3 b, float ra, float rb){ vec3 pa=p-a, ba=b-a; float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.); return length(pa-ba*h)-mix(ra,rb,h); }
+float sdBox(vec3 p, vec3 b){ vec3 q=abs(p)-b; return length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.); }
+float sdRBox(vec3 p, vec3 b, float r){ return sdBox(p,b-r)-r; }
+float sdTorus(vec3 p, vec2 t){ vec2 q=vec2(length(p.xz)-t.x,p.y); return length(q)-t.y; }
+float sdCyl(vec3 p, float r, float h){ vec2 d=abs(vec2(length(p.xz),p.y))-vec2(r,h); return min(max(d.x,d.y),0.)+length(max(d,0.)); }
+float sdCone(vec3 p, float h, float r1, float r2){
+  vec2 q=vec2(length(p.xz),p.y); vec2 k1=vec2(r2,h); vec2 k2=vec2(r2-r1,2.*h);
+  vec2 ca=vec2(q.x-min(q.x,(q.y<0.)?r1:r2), abs(q.y)-h);
+  vec2 cb=q-k1+k2*clamp(dot(k1-q,k2)/dot(k2,k2),0.,1.);
+  float s=(cb.x<0. && ca.y<0.)?-1.:1.;
+  return s*sqrt(min(dot(ca,ca),dot(cb,cb))); }
+float sdTri2(vec2 p, vec2 q){
+  p.x=abs(p.x);
+  vec2 a=p-q*clamp(dot(p,q)/dot(q,q),0.,1.);
+  vec2 b=p-q*vec2(clamp(p.x/q.x,0.,1.),1.);
+  float s=-sign(q.y);
+  vec2 d=min(vec2(dot(a,a),s*(p.x*q.y-p.y*q.x)), vec2(dot(b,b),s*(p.y-q.y)));
+  return -sqrt(d.x)*sign(d.y); }
+float sdEar(vec3 p, float h, float w, float th, float rr){
+  float d2=sdTri2(vec2(p.x, h-p.y), vec2(w,h)) + rr;
+  vec2 ww=vec2(d2, abs(p.z)-th);
+  return min(max(ww.x,ww.y),0.)+length(max(ww,0.))-rr; }
+
+// ---------------- scene constants ----------------
+const float WALLZ = -1.0;
+const float WALLT = 0.22;
+const float GLASSZ = -1.13;
+const vec4  WIN = vec4(-0.86, 0.55, 0.46, 1.66);
+const float MX = -0.20;
+const float MY = 1.13;
+const float FRW = 0.045;
+const float LWALLX = -1.80;
+const vec3  LAMP_POS = vec3(0.86, 1.16, -0.62);
+const vec3  FIRE_P = vec3(1.35, 0.42, 1.10);
+const vec3  RUG_C = vec3(0.12, 0.0, 0.30);
+const float RUG_R = 0.52;
+const vec3  BED_C = vec3(-0.66, 0.0, 0.34);
+const vec3  YARN_C = vec3(-0.12, 0.042, -0.30);
+
+const vec3 FUFU_P = vec3(0.10, 0.55, -0.975);
+const vec3 MIAN_P = vec3(-0.44, 0.0, -0.58);
+const vec3 BUBU_P = vec3(0.14, 0.014, 0.30);
+const vec3 JIJI_P = vec3(-0.66, 0.046, 0.34);
+const float FUFU_Y = 0.22;
+const float MIAN_Y = 2.75;
+const float BUBU_Y = 0.10;
+const float JIJI_Y = 0.55;
+
+vec3 MOON_DIR; vec3 MOON_COL; vec3 LAMP_COL; vec3 FIRE_COL;
+bool gShadow = false;
+float T;
+float fufuHY, fufuHP, mianHY, mianTail, jijiBreath, bubuOpen, bubuHY, bubuRoll, earTw;
+
+void setupAnim(){
+  T = uTime;
+  MOON_DIR = normalize(vec3(-0.30, 0.78, -1.0));
+  MOON_COL = vec3(0.42, 0.58, 1.0) * 1.35;
+  LAMP_COL = vec3(1.0, 0.58, 0.28) * 2.6;
+  float fl = 0.80 + 0.12*vnoise2(vec2(T*7.0, 1.3)) + 0.08*vnoise2(vec2(T*19.0, 7.1));
+  FIRE_COL = vec3(1.0, 0.60, 0.32) * 2.2 * fl;
+  float look = 1.0 - smoothstep(2.4, 3.6, T) + smoothstep(9.2, 10.8, T);
+  fufuHY = mix(-0.30, 1.05, look);
+  fufuHP = mix(-0.10, 0.18, look);
+  mianHY = -0.65 + 0.12*sin(T*0.55);
+  mianTail = T;
+  jijiBreath = 1.0 + 0.022*sin(T*2.0);
+  float b = smoothstep(12.3, 12.75, T) - smoothstep(13.15, 13.9, T);
+  bubuOpen = mix(0.64, 0.0, b);
+  bubuHY = 0.04*sin(T*0.35);
+  bubuRoll = -0.13*smoothstep(13.9, 14.7, T);
+  earTw = smoothstep(7.6, 7.7, T) - smoothstep(7.8, 8.05, T);
+}
+
+// ---------------- cats ----------------
+// head-local: origin head center, +z forward, +y up
+float sdHead(vec3 q, vec3 hs, float cheek, float earH, float earW, float earOut, float earBack){
+  float d = sdEll(q, hs);
+  vec3 qa = vec3(abs(q.x), q.y, q.z);
+  d = smin(d, sdEll(qa - vec3(hs.x*0.46, -hs.y*0.34, hs.z*0.30), vec3(hs.x*0.55, hs.y*0.56, hs.z*0.56)*cheek), 0.02);
+  d = smin(d, sdSphere(qa - vec3(0.0118, -hs.y*0.40, hs.z*0.84), 0.0158), 0.012);
+  d = smin(d, sdSphere(q - vec3(0.0, -hs.y*0.70, hs.z*0.66), 0.0125), 0.012);
+  vec3 qe = qa - vec3(hs.x*0.56, hs.y*0.55, -hs.z*0.08);
+  qe.xy *= rot(earOut);
+  qe.yz *= rot(earBack);
+  d = smin(d, sdEar(qe, earH, earW, 0.0042, 0.0045), 0.011);
+  d = smin(d, sdEll(q - vec3(0.0, -hs.y*0.12, hs.z*1.02), vec3(0.0085,0.0058,0.0062)), 0.004);
+  return d;
+}
+float sdWhiskers(vec3 q, vec3 hs){
+  if (length(q) > 0.13) return 1e9;
+  vec3 qa = vec3(abs(q.x), q.y, q.z);
+  vec3 o = vec3(0.021, -hs.y*0.42, hs.z*1.04);
+  float d = 1e9;
+  for (int i=0; i<3; i++){
+    float fi = float(i) - 1.0;
+    vec3 dir = normalize(vec3(1.0, 0.10 - fi*0.22, 0.14));
+    vec3 a = o + vec3(-abs(fi)*0.002, fi*0.0065, -abs(fi)*0.002);   // roots in separate rows on the pad
+    vec3 m = a + dir*0.030 + vec3(0.0, -0.002, 0.0);
+    vec3 b = m + normalize(dir + vec3(0.0,-0.22,-0.15))*0.032;
+    d = min(d, sdCap(qa, a, m, 0.00042));
+    d = min(d, sdCap(qa, m, b, 0.00032));
+  }
+  return d;
+}
+vec3 eyeC(vec3 hs){ return vec3(hs.x*0.41, hs.y*0.10, hs.z*0.76); }
+float sdEyes(vec3 q, vec3 hs){ vec3 qa=vec3(abs(q.x),q.y,q.z); return sdSphere(qa - eyeC(hs), 0.0142); }
+
+// fufu & mianmian share the sitting body
+const vec3 HS_FUFU = vec3(0.066, 0.056, 0.058);
+const vec3 HS_MIAN = vec3(0.058, 0.051, 0.054);
+const vec3 HS_BUBU = vec3(0.069, 0.057, 0.058);
+const vec3 HS_JIJI = vec3(0.056, 0.050, 0.054);
+
+float catSit(vec3 p, vec3 hs, float cheek, float earH, float hy, float hp, float tailT, float tailA0, float tailA1, float tailR, float fluff, out vec3 lh, out float dh, out float de){
+  float d = sdEll(p - vec3(0.0, 0.068, -0.028), vec3(0.086, 0.070, 0.090)*fluff);
+  vec3 pc = p - vec3(0.0, 0.136, 0.022);
+  pc.yz *= rot(-0.25);
+  d = smin(d, sdEll(pc, vec3(0.061, 0.074, 0.059)*fluff), 0.05);
+  d = smin(d, sdEll(p - vec3(0.0, 0.165, 0.058), vec3(0.045, 0.045, 0.030)*fluff), 0.03);
+  vec3 pl = vec3(abs(p.x), p.y, p.z);
+  d = smin(d, sdCapR(pl, vec3(0.025, 0.105, 0.048), vec3(0.023, 0.016, 0.070), 0.021, 0.016), 0.022);
+  d = smin(d, sdEll(pl - vec3(0.023, 0.012, 0.077), vec3(0.019, 0.012, 0.022)), 0.012);
+  d = smin(d, sdEll(pl - vec3(0.062, 0.013, 0.028), vec3(0.021, 0.013, 0.034)), 0.02);
+  vec3 hc = vec3(0.0, 0.208, 0.036);
+  lh = p - hc;
+  lh.xz *= rot(hy);
+  lh.yz *= rot(hp);
+  float dhead = sdHead(lh, hs, cheek, earH, 0.023, 0.32, -0.12);
+  de = sdEyes(lh, hs);
+  dh = min(dhead, de);
+  de = min(de, sdWhiskers(lh, hs) + 0.0);
+  d = smin(d, dhead, 0.032);
+  // tail
+  float dt = 1e9;
+  vec3 prev = vec3(sin(tailA0)*0.075, 0.018, cos(tailA0)*0.075 - 0.03);
+  for (int i=1; i<=8; i++){
+    float s = float(i)/8.0;
+    float sw = sin(tailT*1.7 - s*2.6)*0.32*s*s;
+    float a = mix(tailA0, tailA1, s) + sw;
+    float r = mix(0.075, tailR, s);
+    vec3 cur = vec3(sin(a)*r, 0.016 + 0.006*s, cos(a)*r - 0.03);
+    dt = min(dt, sdCapR(p, prev, cur, mix(0.0175, 0.0125, s-0.125), mix(0.0175, 0.0125, s)));
+    prev = cur;
+  }
+  d = smin(d, dt, 0.016);
+  d = min(d, de);
+  return d;
+}
+
+float catLoaf(vec3 p, out vec3 lh, out float dh, out float de){
+  float d = sdEll(p - vec3(0.0, 0.074, -0.03), vec3(0.108, 0.080, 0.138));
+  d = smin(d, sdEll(p - vec3(0.0, 0.072, 0.070), vec3(0.086, 0.070, 0.064)), 0.04);
+  d = smax(d, -(p.y - 0.002), 0.03);
+  vec3 pa = vec3(abs(p.x), p.y, p.z);
+  d = smin(d, sdEll(pa - vec3(0.034, 0.013, 0.118), vec3(0.021, 0.013, 0.022)), 0.016);
+  vec3 hc = vec3(0.0, 0.150, 0.088);
+  lh = p - hc;
+  lh.xz *= rot(bubuHY);
+  lh.yz *= rot(0.06);
+  lh.xy *= rot(bubuRoll);
+  float dhead = sdHead(lh, HS_BUBU, 1.32, 0.030, 0.021, 0.62, -0.25);
+  de = sdEyes(lh, HS_BUBU);
+  dh = min(dhead, de);
+  de = min(de, sdWhiskers(lh, HS_BUBU));
+  d = smin(d, dhead, 0.04);
+  // tail curled along the right side
+  float dt = 1e9;
+  vec3 prev = vec3(0.07, 0.02, -0.12);
+  for (int i=1; i<=6; i++){
+    float s = float(i)/6.0;
+    float a = mix(2.6, 1.55, s);
+    vec3 cur = vec3(sin(a)*0.112, 0.018 + 0.006*sin(s*3.1), cos(a)*0.118 - 0.01);
+    dt = min(dt, sdCapR(p, prev, cur, mix(0.018, 0.0125, s-1./6.), mix(0.018, 0.0125, s)));
+    prev = cur;
+  }
+  d = smin(d, dt, 0.02);
+  d = min(d, de);
+  return d;
+}
+
+float catCurl(vec3 p, out vec3 lh, out float dh, out float de){
+  float d = 1e9;
+  for (int i=0; i<5; i++){
+    float s = float(i)/4.0;
+    float a = mix(-2.4, 1.0, s);
+    vec3 c = vec3(sin(a)*0.078, 0.052, cos(a)*0.078);
+    float r = mix(0.056, 0.070, sin(s*PI)) * jijiBreath;
+    d = smin(d, sdSphere(p - c, r), 0.05);
+  }
+  vec3 hc = vec3(0.062, 0.078, 0.088);
+  lh = p - hc;
+  lh.xz *= rot(-0.75);
+  lh.yz *= rot(0.38);
+  lh.xy *= rot(-0.30);
+  float tw = earTw*0.25;
+  float dhead = sdHead(lh, HS_JIJI, 0.98, 0.050 - tw*0.01, 0.024, 0.36 + tw, -0.10);
+  dh = dhead; de = sdWhiskers(lh, HS_JIJI);
+  d = smin(d, dhead, 0.028);
+  // tail wraps around the front, under the chin
+  float dt = 1e9;
+  vec3 prev = vec3(sin(-2.4)*0.09, 0.03, cos(-2.4)*0.09);
+  for (int i=1; i<=7; i++){
+    float s = float(i)/7.0;
+    float a = mix(-2.4, -4.9, s);
+    float r = mix(0.10, 0.125, s);
+    vec3 cur = vec3(sin(a)*r, 0.024 - 0.006*s, cos(a)*r);
+    dt = min(dt, sdCapR(p, prev, cur, mix(0.017, 0.012, s-1./7.), mix(0.017, 0.012, s)));
+    prev = cur;
+  }
+  d = smin(d, dt, 0.02);
+  d = min(d, de);
+  return d;
+}
+
+vec3 toLocal(vec3 p, vec3 pos, float yaw, float s){ vec3 q = p - pos; q.xz *= rot(yaw); return q/s; }
+
+float catFufu(vec3 p, out vec3 lb, out vec3 lh, out float dh, out float de){
+  lb = toLocal(p, FUFU_P, FUFU_Y, 1.0);
+  float d = catSit(lb, HS_FUFU, 1.20, 0.044, fufuHY, fufuHP, T*0.6, -2.6, 0.55, 0.105, 1.06, lh, dh, de);
+  return d;
+}
+float catMian(vec3 p, out vec3 lb, out vec3 lh, out float dh, out float de){
+  lb = toLocal(p, MIAN_P, MIAN_Y, 0.97);
+  float d = catSit(lb, HS_MIAN, 1.0, 0.046, mianHY, 0.08, mianTail, -3.1, -3.9, 0.24, 1.0, lh, dh, de);
+  dh *= 0.97; de *= 0.97;
+  return d*0.97;
+}
+float catBubu(vec3 p, out vec3 lb, out vec3 lh, out float dh, out float de){
+  lb = toLocal(p, BUBU_P, BUBU_Y, 1.06);
+  float d = catLoaf(lb, lh, dh, de);
+  dh *= 1.06; de *= 1.06;
+  return d*1.06;
+}
+float catJiji(vec3 p, out vec3 lb, out vec3 lh, out float dh, out float de){
+  lb = toLocal(p, JIJI_P, JIJI_Y, 0.96);
+  float d = catCurl(lb, lh, dh, de);
+  dh *= 0.96;
+  return d*0.96;
+}
+
+// ---------------- room ----------------
+float dBackWall(vec3 p){
+  float slab = abs(p.z - (WALLZ - WALLT*0.5)) - WALLT*0.5;
+  vec3 c = vec3((WIN.x+WIN.z)*0.5, (WIN.y+WIN.w)*0.5, WALLZ - WALLT*0.5);
+  float hole = sdBox(p - c, vec3((WIN.z-WIN.x)*0.5, (WIN.w-WIN.y)*0.5, WALLT));
+  return max(slab, -hole);
+}
+float dSill(vec3 p){
+  vec3 c = vec3((WIN.x+WIN.z)*0.5, WIN.y - 0.022, WALLZ + 0.08);
+  return sdRBox(p - c, vec3((WIN.z-WIN.x)*0.5 + 0.09, 0.022, 0.08), 0.007);
+}
+float dFrame(vec3 p){
+  vec3 c = vec3((WIN.x+WIN.z)*0.5, (WIN.y+WIN.w)*0.5, GLASSZ);
+  vec3 q = p - c;
+  vec2 hs = vec2((WIN.z-WIN.x)*0.5, (WIN.w-WIN.y)*0.5);
+  float outer = sdBox(q, vec3(hs, 0.028));
+  float inner = sdBox(q, vec3(hs - FRW, 0.06));
+  float d = max(outer, -inner);
+  d = min(d, sdBox(q - vec3(MX - c.x, 0.0, 0.0), vec3(0.017, hs.y, 0.022)));
+  d = min(d, sdBox(q - vec3(0.0, MY - c.y, 0.0), vec3(hs.x, 0.017, 0.022)));
+  return d;
+}
+// fairy lights: 13 on top, 6 down each side
+const int NTOP = 13;
+const int NSIDE = 6;
+vec3 bulbPos(int i){
+  if (i < NTOP){
+    float s = float(i)/float(NTOP-1);
+    float x = mix(WIN.x - 0.02, WIN.z + 0.02, s);
+    float sag = 0.085*(1.0 - pow(2.0*s - 1.0, 2.0));
+    return vec3(x, WIN.w + 0.075 - sag, WALLZ + 0.035);
+  }
+  int j = i - NTOP;
+  float side = (j < NSIDE) ? -1.0 : 1.0;
+  int k = (j < NSIDE) ? j : j - NSIDE;
+  float s = float(k + 1)/float(NSIDE);
+  float x = (side < 0.0) ? WIN.x - 0.05 : WIN.z + 0.05;
+  return vec3(x + side*0.012*sin(s*7.0), WIN.w + 0.06 - s*0.85, WALLZ + 0.03);
+}
+const int NBULB = 25;
+float bulbGlow(int i){ return 0.72 + 0.28*sin(T*2.3 + float(i)*1.93) * sin(T*0.7 + float(i)*0.61); }
+float dBulbs(vec3 p, out int bid){
+  float d = 1e9; bid = 0;
+  if (p.z > WALLZ + 0.12 || p.y < WIN.w - 0.95) return 1e9;
+  for (int i=0; i<NBULB; i++){
+    float di = sdEll(p - bulbPos(i), vec3(0.0105, 0.0135, 0.0105));
+    if (di < d){ d = di; bid = i; }
+  }
+  // wire
+  for (int i=0; i<NTOP-1; i++){
+    d = min(d, sdCap(p, bulbPos(i) + vec3(0,0.012,0), bulbPos(i+1) + vec3(0,0.012,0), 0.0018));
+  }
+  return d;
+}
+float dLamp(vec3 p, out int part){
+  vec3 q = p - vec3(LAMP_POS.x, 0.0, LAMP_POS.z);
+  float base = sdCyl(q - vec3(0.0,0.012,0.0), 0.12, 0.010) - 0.004;
+  float pole = sdCap(q, vec3(0.0,0.02,0.0), vec3(0.0,LAMP_POS.y-0.02,0.0), 0.0105);
+  float metal = min(base, pole);
+  vec3 qs = q - vec3(0.0, LAMP_POS.y, 0.0);
+  float cone = sdCone(qs, 0.125, 0.175, 0.112);
+  float shade = max(abs(cone) - 0.003, abs(qs.y) - 0.118);
+  float bulb = sdSphere(qs - vec3(0.0,-0.02,0.0), 0.032);
+  part = 0;
+  float d = metal;
+  if (shade < d){ d = shade; part = 1; }
+  if (bulb < d){ d = bulb; part = 2; }
+  return d;
+}
+float dRug(vec3 p){ return sdCyl(p - RUG_C - vec3(0.0,0.006,0.0), RUG_R, 0.006) - 0.002; }
+float dBed(vec3 p){
+  vec3 q = p - BED_C;
+  float base = sdCyl(q - vec3(0.0,0.022,0.0), 0.20, 0.02) - 0.01;
+  float rim = sdTorus(q - vec3(0.0,0.062,0.0), vec2(0.19, 0.058));
+  return smin(base, rim, 0.03);
+}
+float dYarn(vec3 p){
+  float d = sdSphere(p - YARN_C, 0.042);
+  vec3 prev = YARN_C + vec3(0.03, -0.035, 0.02);
+  for (int i=1; i<=5; i++){
+    float s = float(i)/5.0;
+    vec3 cur = YARN_C + vec3(0.03 + s*0.20, -0.038, 0.02 + sin(s*5.0)*0.05 + s*0.08);
+    d = min(d, sdCap(p, prev, cur, 0.0028));
+    prev = cur;
+  }
+  return d;
+}
+
+// material ids
+// 1 floor 2 wall 3 sill/frame paint 4 rug 5 bed 6 yarn 7 lamp metal 8 lamp shade 9 lamp bulb 10 fairy bulb 11 ceiling
+// 20 fufu 21 mian 22 bubu 23 jiji
+float scene(vec3 p, out int mat){
+  float d = p.y; mat = 1;
+  float t;
+  t = 2.45 - p.y; if (t < d){ d = t; mat = 11; }
+  t = p.x - LWALLX; if (t < d){ d = t; mat = 2; }
+  t = dBackWall(p); if (t < d){ d = t; mat = 2; }
+  t = dSill(p); if (t < d){ d = t; mat = 3; }
+  t = dFrame(p); if (t < d){ d = t; mat = 3; }
+  int lp; if (!gShadow){ t = dLamp(p, lp); if (t < d){ d = t; mat = 7 + lp; } }
+  t = dRug(p); if (t < d){ d = t; mat = 4; }
+  t = dBed(p); if (t < d){ d = t; mat = 5; }
+  t = dYarn(p); if (t < d){ d = t; mat = 6; }
+  int bid; if (!gShadow){ t = dBulbs(p, bid); if (t < d){ d = t; mat = 10; } }
+  vec3 lb, lh; float dh, de;
+  // cats with bounding spheres
+  t = length(p - FUFU_P - vec3(0.0,0.17,0.0)) - 0.25;
+  if (t < 0.03) t = catFufu(p, lb, lh, dh, de);
+  if (t < d){ d = t; mat = 20; }
+  t = length(p - MIAN_P - vec3(0.0,0.17,0.0)) - 0.33;
+  if (t < 0.03) t = catMian(p, lb, lh, dh, de);
+  if (t < d){ d = t; mat = 21; }
+  t = length(p - BUBU_P - vec3(0.0,0.11,0.0)) - 0.24;
+  if (t < 0.03) t = catBubu(p, lb, lh, dh, de);
+  if (t < d){ d = t; mat = 22; }
+  t = length(p - JIJI_P - vec3(0.0,0.08,0.03)) - 0.22;
+  if (t < 0.03) t = catJiji(p, lb, lh, dh, de);
+  if (t < d){ d = t; mat = 23; }
+  return d;
+}
+float map(vec3 p){ int m; return scene(p, m); }
+
+vec3 calcNormal(vec3 p){
+  const vec2 k = vec2(1,-1);
+  const float e = 0.0004;
+  return normalize(k.xyy*map(p+k.xyy*e) + k.yyx*map(p+k.yyx*e) + k.yxy*map(p+k.yxy*e) + k.xxx*map(p+k.xxx*e));
+}
+float calcAO(vec3 p, vec3 n){
+  float occ = 0.0, sca = 1.0;
+  for (int i=0; i<5; i++){
+    float h = 0.012 + 0.07*float(i)/4.0;
+    occ += (h - map(p + h*n))*sca;
+    sca *= 0.82;
+  }
+  return clamp(1.0 - 2.6*occ, 0.0, 1.0);
+}
+// shadows: lights are sampled stochastically (area lights), so each sample traces a near-hard shadow
+// and the accumulation over samples produces clean penumbrae without banding
+float softShadow(vec3 ro, vec3 rd, float tmin, float tmax, float k){
+  float res = 1.0;
+  float t = tmin;
+  gShadow = true;
+  for (int i=0; i<72; i++){
+    vec3 p = ro + rd*t;
+    if (p.z < WALLZ - WALLT - 0.01) break;
+    float h = map(p);
+    if (h < 0.0004){ res = 0.0; break; }
+    res = min(res, k*h/t);
+    t += clamp(h, 0.003, 0.09);
+    if (t > tmax) break;
+  }
+  gShadow = false;
+  return clamp(res, 0.0, 1.0);
+}
+vec3 randSphere(float salt){
+  vec2 r = hash22(gl_FragCoord.xy*0.913 + vec2(uSeed*3.71 + salt, uSeed*1.37 + salt*2.1));
+  float z = 2.0*r.x - 1.0; float a = 2.0*PI*r.y; float s = sqrt(max(1.0 - z*z, 0.0));
+  return vec3(s*cos(a), z, s*sin(a));
+}
+
+// analytic: does a point see the moon through the window panes?
+float windowLit(vec3 p, float soft){
+  float t = (GLASSZ - p.z)/MOON_DIR.z;
+  if (t < 0.0) return 1.0;
+  vec3 q = p + MOON_DIR*t;
+  float e = soft;
+  float inX = smoothstep(WIN.x+FRW-e, WIN.x+FRW+e, q.x) * smoothstep(WIN.z-FRW+e, WIN.z-FRW-e, q.x);
+  float inY = smoothstep(WIN.y+FRW-e, WIN.y+FRW+e, q.y) * smoothstep(WIN.w-FRW+e, WIN.w-FRW-e, q.y);
+  float m = smoothstep(0.017-e, 0.017+e, abs(q.x - MX)) * smoothstep(0.017-e, 0.017+e, abs(q.y - MY));
+  return inX*inY*m;
+}
+float shadeTransmit(vec3 dirFromLamp){
+  // light leaving the lamp: open bottom/top pass fully, fabric passes a little
+  float y = dirFromLamp.y;
+  float open = smoothstep(-0.52, -0.62, y) + smoothstep(0.66, 0.76, y);
+  return mix(0.16, 1.0, clamp(open, 0.0, 1.0));
+}
+
+// ---------------- outside ----------------
+float houseSil(vec2 P, out float win){
+  win = 0.0;
+  float cell = floor(P.x/3.6);
+  float h = hash11(cell*3.7);
+  float cx = (cell+0.5)*3.6 + (h-0.5)*0.8;
+  float w = 1.1 + 0.5*hash11(cell*1.3);
+  float H = 1.6 + 1.6*hash11(cell*5.1);
+  float x = P.x - cx;
+  float body = step(abs(x), w) * step(P.y, H) * step(-0.8, P.y);
+  float roofH = 0.9 + 0.4*h;
+  float roof = step(P.y, H + roofH*(1.0 - abs(x)/(w+0.25))) * step(H, P.y) * step(abs(x), w+0.25);
+  float occ = max(body, roof);
+  // lit windows
+  vec2 wq = vec2(x, P.y - H*0.55);
+  vec2 wc = fract(wq/vec2(0.55, 0.75)) - 0.5;
+  vec2 wid = floor(wq/vec2(0.55, 0.75));
+  float lit = step(0.45, hash12(wid + cell*7.0));
+  win = body * lit * step(abs(wc.x), 0.18) * step(abs(wc.y), 0.22) * step(abs(x), w - 0.2) * step(0.3, P.y) * step(P.y, H - 0.3);
+  // snow on roof edge
+  return occ;
+}
+float treeSil(vec2 P, out float snowy){
+  float cell = floor(P.x/1.1);
+  float r = hash11(cell*9.1);
+  float cx = (cell+0.5)*1.1 + (r-0.5)*0.5;
+  float H = 1.2 + 1.3*hash11(cell*2.3);
+  float x = abs(P.x - cx);
+  float y = P.y + 0.6;
+  float tiers = 0.0; snowy = 0.0;
+  for (int i=0; i<4; i++){
+    float fi = float(i);
+    float top = H*(0.45 + fi*0.18) ;
+    float bot = top - H*0.42;
+    float wdt = (0.95 - fi*0.17)*H*0.32;
+    float yy = (y - bot)/(top - bot);
+    float inside = step(0.0, yy)*step(yy, 1.0)*step(x, wdt*(1.0-yy));
+    tiers = max(tiers, inside);
+    snowy = max(snowy, inside*smoothstep(0.55, 0.9, yy + (vnoise2(P*6.0)-0.5)*0.3) );
+  }
+  float trunk = step(x, 0.08)*step(y, H*0.12);
+  return max(tiers, trunk) * step(0.25, r);
+}
+float flakes(vec3 pg, vec3 rd, float zL, float dens, float size, float speed, float seed){
+  float t = (zL - pg.z)/rd.z;
+  vec3 P = pg + rd*t;
+  vec2 uv = P.xy*dens;
+  uv.y += T*speed*dens;
+  uv.x += sin(T*0.7 + floor(uv.y)*1.3 + seed)*0.35;
+  vec2 id = floor(uv); vec2 f = fract(uv);
+  vec2 c = 0.2 + 0.6*hash22(id + seed);
+  float r = size*(0.55 + 0.9*hash12(id + seed + 3.1))*dens;
+  float on = step(0.30, hash12(id*1.37 + seed*1.7));
+  return on * smoothstep(r, r*0.25, length(f - c));
+}
+vec3 outside(vec3 pg, vec3 rd){
+  float h = rd.y;
+  vec3 col = mix(srgb(vec3(0.20,0.29,0.43)), srgb(vec3(0.045,0.07,0.15)), smoothstep(-0.02, 0.5, h));
+  float md = max(dot(rd, MOON_DIR), 0.0);
+  col += srgb(vec3(0.55,0.65,0.85))*0.25*pow(md, 6.0);
+  // hills far away
+  float th = (-60.0 - pg.z)/rd.z; vec3 Ph = pg + rd*th;
+  float hill = -1.2 + 3.5*vnoise2(vec2(Ph.x*0.05, 1.0)) + 1.5*vnoise2(vec2(Ph.x*0.13, 4.0));
+  if (Ph.y < hill) col = mix(srgb(vec3(0.30,0.38,0.52)), srgb(vec3(0.18,0.24,0.36)), smoothstep(hill, hill-3.0, Ph.y));
+  // ground (snowy yard)
+  if (rd.y < 0.0){
+    float tg = (-0.7 - pg.y)/rd.y;
+    vec3 Pg = pg + rd*tg;
+    if (tg > 0.0 && Pg.z > -60.0){
+      vec3 snow = srgb(vec3(0.62,0.71,0.86));
+      snow *= 0.82 + 0.18*vnoise2(Pg.xz*0.8);
+      float sp = step(0.9965, hash12(floor(Pg.xz*90.0)));
+      snow += sp*vec3(0.9,0.95,1.0)*0.9*smoothstep(25.0, 2.0, tg);
+      col = mix(snow*0.55, col, smoothstep(10.0, 55.0, tg));
+    }
+  }
+  // houses
+  float tH = (-18.0 - pg.z)/rd.z; vec3 PH = pg + rd*tH;
+  float win;
+  float hs = houseSil(vec2(PH.x, PH.y + 0.7), win);
+  if (hs > 0.5){
+    vec3 hc = srgb(vec3(0.16,0.19,0.27));
+    float roofSnow = 0.0;
+    col = mix(col, hc, 0.92);
+    col += win*srgb(vec3(1.0,0.72,0.38))*1.6;
+  }
+  // trees
+  float tT = (-10.0 - pg.z)/rd.z; vec3 PT = pg + rd*tT;
+  float sn;
+  float tr = treeSil(vec2(PT.x, PT.y), sn);
+  if (tr > 0.5){
+    vec3 tc = mix(srgb(vec3(0.13,0.19,0.27)), srgb(vec3(0.55,0.63,0.78)), sn*0.7);
+    col = mix(col, tc, 0.85);
+  }
+  // snowfall (far to near)
+  vec3 sc = srgb(vec3(0.90,0.94,1.0));
+  col = mix(col, sc*0.55, flakes(pg, rd, -9.0, 9.0, 0.020, 0.55, 1.0));
+  col = mix(col, sc*0.70, flakes(pg, rd, -5.0, 6.0, 0.026, 0.62, 2.0));
+  col = mix(col, sc*0.85, flakes(pg, rd, -3.0, 4.2, 0.030, 0.70, 3.0));
+  col = mix(col, sc*1.00, flakes(pg, rd, -1.9, 3.0, 0.034, 0.78, 4.0));
+  col = mix(col, sc*1.10, 0.85*flakes(pg, rd, -1.35, 2.2, 0.040, 0.85, 5.0));
+  return col;
+}
+vec3 glassFx(vec3 col, vec3 pg){
+  // frost creeping from the bottom corners of each pane
+  float px0 = (pg.x < MX) ? WIN.x + FRW : MX + 0.017;
+  float px1 = (pg.x < MX) ? MX - 0.017 : WIN.z - FRW;
+  float py0 = (pg.y < MY) ? WIN.y + FRW : MY + 0.017;
+  float ex = min(pg.x - px0, px1 - pg.x);
+  float ey = pg.y - py0;
+  float e = min(ex*1.6, ey) + (fbm(pg*24.0) - 0.5)*0.07;
+  float corner = smoothstep(0.16, 0.0, min(ex, 0.35) + ey*0.8 + (fbm(pg*18.0)-0.5)*0.08);
+  float frost = max(smoothstep(0.05, 0.0, e), corner)*0.85;
+  vec3 fc = srgb(vec3(0.70,0.78,0.90))*0.42;
+  col = mix(col, fc + col*0.35, frost);
+  col += srgb(vec3(1.0,0.62,0.32))*0.012;
+  return col;
+}
+
+// ---------------- materials ----------------
+vec3 pattFufu(vec3 pb, vec3 ph, bool head){
+  vec3 W = srgb(vec3(0.95,0.93,0.89));
+  vec3 O = srgb(vec3(0.90,0.55,0.25));
+  vec3 B = srgb(vec3(0.12,0.10,0.09));
+  vec3 col = W;
+  if (head){
+    float n = fbm(ph*55.0) - 0.5;
+    float cap = smoothstep(0.0, 0.005, ph.y - 0.038 + n*0.008 + abs(ph.x)*0.22);
+    cap *= smoothstep(0.004, 0.0, abs(ph.x) - 0.030 + n*0.01);
+    float side = smoothstep(0.0, 0.008, abs(ph.x) - 0.014 + n*0.012) * smoothstep(-0.008, 0.01, ph.y - 0.004 + n*0.014);
+    side *= 1.0 - smoothstep(0.0, 0.01, -ph.z + 0.035);
+    col = mix(col, O, side);
+    col = mix(col, B, cap);
+    float mus = 1.0 - smoothstep(0.003, 0.007, length((ph - vec3(-0.008,-0.021,0.059))*vec3(1.0,1.5,0.6)) + n*0.006);
+    col = mix(col, O*0.9, mus);
+  } else {
+    float n = fbm(pb*22.0) - 0.5;
+    float o = smoothstep(0.0, 0.012, -pb.x - 0.012 + n*0.03) * smoothstep(0.025, 0.06, pb.y + n*0.03) * smoothstep(0.03, -0.01, pb.z + n*0.03);
+    float bk = smoothstep(0.0, 0.012, 0.034 - length((pb - vec3(-0.075, 0.10, -0.035))*vec3(0.55,1.0,0.9)) + n*0.02);
+    float tl = smoothstep(0.03, 0.0, pb.y) * step(0.0, -pb.z);   // tail region low & behind
+    col = mix(col, O, max(o, tl*0.0));
+    col = mix(col, B, o*bk);
+  }
+  return col;
+}
+vec3 pattMian(vec3 pb, vec3 ph, bool head){
+  vec3 W = srgb(vec3(0.94,0.92,0.88));
+  vec3 O = srgb(vec3(0.84,0.50,0.22));
+  vec3 Br = srgb(vec3(0.38,0.27,0.18));
+  vec3 Dk = srgb(vec3(0.13,0.09,0.07));
+  vec3 col = W;
+  if (head){
+    float n = fbm(ph*50.0) - 0.5;
+    float front = smoothstep(0.012, 0.03, ph.z);
+    float blaze = front*smoothstep(0.010, 0.002, abs(ph.x) - 0.004 - max(0.0, -ph.y)*0.45 + n*0.006);
+    float muz = front*smoothstep(0.0, 0.008, -ph.y - 0.008 + n*0.008);
+    float coat = 1.0 - max(blaze, muz);
+    float stripes = smoothstep(0.2, 0.8, sin(ph.y*260.0 + n*8.0)*0.5 + 0.5);
+    vec3 c = mix(O, Br, smoothstep(0.0, 0.02, ph.y + n*0.02));
+    c = mix(c, Dk, stripes*0.45);
+    col = mix(W, c, coat);
+  } else {
+    float n = fbm(pb*20.0) - 0.5;
+    // white belly/chest/legs (front & low), tabby back
+    float back = smoothstep(0.0, 0.02, -pb.z + 0.02 + n*0.04) + smoothstep(0.0, 0.03, pb.y - 0.11 + n*0.03 - pb.z*0.6);
+    back = clamp(back, 0.0, 1.0) * smoothstep(0.012, 0.04, pb.y + n*0.02);
+    float ang = atan(pb.x, -pb.z);
+    float str = smoothstep(0.15, 0.85, sin(pb.y*170.0 + ang*3.0 + n*9.0)*0.5 + 0.5);
+    float orp = smoothstep(0.1, 0.25, fbm(pb*9.0 + 3.0) - 0.42);
+    vec3 c = mix(Br, O, orp);
+    c = mix(c, Dk, str*0.55);
+    // tail rings on the floor
+    float tailZone = smoothstep(0.035, 0.02, pb.y);
+    float rings = smoothstep(0.3, 0.7, sin(length(pb.xz - vec2(0.0,-0.10))*150.0)*0.5+0.5);
+    c = mix(c, mix(Br, Dk, rings), tailZone);
+    col = mix(W, c, max(back, tailZone*step(pb.z, -0.06)));
+  }
+  return col;
+}
+vec3 pattJiji(vec3 ph, bool head){
+  vec3 W = srgb(vec3(0.96,0.95,0.93));
+  if (!head) return W;
+  float n = fbm(ph*60.0) - 0.5;
+  float patch_ = smoothstep(0.0, 0.008, ph.y - 0.026 + n*0.014 + abs(ph.x)*0.2) * smoothstep(0.006, 0.0, abs(ph.x) - 0.028 + n*0.01);
+  float stripes = smoothstep(0.3, 0.7, sin(ph.x*420.0 + n*6.0)*0.5+0.5);
+  vec3 g = mix(srgb(vec3(0.70,0.70,0.72)), srgb(vec3(0.50,0.50,0.53)), stripes);
+  return mix(W, g, patch_*0.9);
+}
+vec3 pattBubu(vec3 pb, vec3 ph, bool head){
+  vec3 G = srgb(vec3(0.32,0.39,0.56));
+  float n = fbm((head?ph:pb)*30.0);
+  vec3 c = G*(0.88 + 0.22*n);
+  if (head) c = mix(c, srgb(vec3(0.46,0.51,0.62)), smoothstep(0.030, 0.018, length((ph - vec3(0.0,-0.022,0.05))*vec3(0.8,1.2,1.0)))*0.55);
+  return c;
+}
+float innerEarMask(vec3 lh, vec3 hs, float earH, float earW, float earOut, float earBack){
+  vec3 qa = vec3(abs(lh.x), lh.y, lh.z);
+  vec3 qe = qa - vec3(hs.x*0.56, hs.y*0.55, -hs.z*0.08);
+  qe.xy *= rot(earOut);
+  qe.yz *= rot(earBack);
+  float tri = sdTri2(vec2(qe.x, earH - qe.y), vec2(earW, earH));
+  float onEar = smoothstep(0.0025, 0.0008, sdEar(qe, earH, earW, 0.0042, 0.0045));
+  return onEar * smoothstep(0.0, 0.0015, qe.z) * smoothstep(-0.0025, -0.0055, tri) * smoothstep(0.003, 0.008, qe.y);
+}
+
+// eye shading: returns color (pre-light) and sets lid amount
+vec3 eyeColor(vec3 ph, vec3 hs, vec3 iris, float open, float slant, float pupilW, vec3 lidCol, out float isLid, out float gloss){
+  float sx = sign(ph.x);
+  vec3 c = eyeC(hs); c.x *= sx;
+  vec3 q = normalize(ph - c);
+  vec3 dir = normalize(vec3(sx*0.10, 0.02, 1.0));
+  float ca = dot(q, dir);
+  // lid line in eye space (y up); slant lowers the inner corner
+  float lidY = -1.0 + 2.0*open + slant*(-sx*q.x);
+  isLid = step(lidY, q.y);
+  float lowLid = step(q.y, -0.86);
+  isLid = max(isLid, lowLid);
+  gloss = 1.0 - isLid;
+  vec3 col = iris*(0.70 + 0.45*smoothstep(0.80, 0.97, ca));
+  // tangent coords around the gaze direction
+  vec3 tu = normalize(cross(vec3(0.0,1.0,0.0), dir));
+  vec3 tv = cross(dir, tu);
+  vec2 e2 = vec2(dot(q, tu), dot(q, tv));
+  float pr = length(e2/vec2(0.15*pupilW, 0.36));
+  col = mix(col, vec3(0.012), smoothstep(1.06, 0.94, pr)*step(0.0, ca));
+  col = mix(col, srgb(vec3(0.07,0.05,0.03)), smoothstep(0.70, 0.64, ca)); // limbal ring
+  // painted catchlight
+  float cl = smoothstep(0.975, 0.985, dot(q, normalize(vec3(sx*0.35 - 0.15, 0.55, 0.78))));
+  col = mix(col, vec3(1.4), cl);
+  return mix(col, lidCol, isLid);
+}
+// closed eyes for sleeping: dark arcs
+float sleepLines(vec3 ph, vec3 hs){
+  vec3 c = eyeC(hs);
+  float x = abs(ph.x) - c.x;
+  float y = ph.y - c.y + 0.002;
+  float curve = y + 18.0*x*x;
+  float line = smoothstep(0.0016, 0.0006, abs(curve)) * step(abs(x), 0.0095) * step(0.025, ph.z);
+  return line;
+}
+
+// ---------------- shading ----------------
+float wrapD(float ndl, float w){ return max((ndl + w)/(1.0 + w), 0.0); }
+vec3 fairyLight(vec3 p, vec3 n){
+  vec3 acc = vec3(0.0);
+  vec3 a = vec3(WIN.x - 0.05, WIN.w - 0.25, WALLZ + 0.04);
+  vec3 b = vec3((WIN.x+WIN.z)*0.5, WIN.w - 0.01, WALLZ + 0.04);
+  vec3 c = vec3(WIN.z + 0.05, WIN.w - 0.25, WALLZ + 0.04);
+  vec3 L1 = a - p, L2 = b - p, L3 = c - p;
+  acc += max(dot(n, normalize(L1)), 0.0)/(dot(L1,L1) + 0.02);
+  acc += max(dot(n, normalize(L2)), 0.0)/(dot(L2,L2) + 0.02);
+  acc += max(dot(n, normalize(L3)), 0.0)/(dot(L3,L3) + 0.02);
+  return acc*vec3(1.0, 0.70, 0.36)*0.055;
+}
+
+vec3 shadeHit(vec3 p, vec3 rd, float tHit){
+  int mat; scene(p, mat);
+  vec3 n = calcNormal(p);
+  vec3 V = -rd;
+  vec3 alb = vec3(0.5);
+  vec3 emi = vec3(0.0);
+  float felt = 0.0, spec = 0.0, shin = 32.0, glossRef = 0.0;
+  bool isCat = mat >= 20;
+  float eyeGloss = 0.0;
+
+  if (mat == 1){
+    // wood floor
+    float w = 0.15;
+    float row = floor(p.z/w);
+    float off = hash11(row*7.13)*1.3;
+    float L = 0.95;
+    float colId = floor((p.x + off)/L);
+    float id = hash12(vec2(row, colId));
+    alb = srgb(mix(vec3(0.50,0.33,0.21), vec3(0.62,0.43,0.28), id));
+    float g = fbm(vec3(p.x*2.5, p.z*60.0, id*13.0));
+    alb *= 0.78 + 0.38*g;
+    float sz = fract(p.z/w), sxx = fract((p.x + off)/L);
+    float seam = smoothstep(0.0, 0.025, sz)*smoothstep(1.0, 0.975, sz)*smoothstep(0.0, 0.004, sxx)*smoothstep(1.0, 0.996, sxx);
+    alb *= mix(0.35, 1.0, seam);
+    spec = 0.25; shin = 60.0; glossRef = 0.10;
+  } else if (mat == 2){
+    alb = srgb(vec3(0.27,0.40,0.41));
+    alb *= 0.9 + 0.12*fbm(p*14.0);
+    // reveal (inside the window opening) and baseboard are painted white
+    bool reveal = p.x > WIN.x - 0.002 && p.x < WIN.z + 0.002 && p.y > WIN.y - 0.002 && p.y < WIN.w + 0.002 && p.z < WALLZ + 0.002;
+    if (reveal || p.y < 0.085) alb = srgb(vec3(0.86,0.85,0.81));
+  } else if (mat == 3){
+    alb = srgb(vec3(0.88,0.87,0.83));
+    spec = 0.12; shin = 40.0;
+  } else if (mat == 11){
+    alb = srgb(vec3(0.30,0.40,0.40));
+  } else if (mat == 4){
+    vec2 q = p.xz - RUG_C.xz;
+    float r = length(q);
+    float band = floor(r/0.07);
+    vec3 cream = srgb(vec3(0.80,0.75,0.66));
+    vec3 navy = srgb(vec3(0.25,0.32,0.42));
+    vec3 must = srgb(vec3(0.70,0.57,0.33));
+    float m = mod(band, 3.0);
+    alb = (m < 0.5) ? cream : (m < 1.5 ? navy : cream);
+    if (band > 6.5) alb = navy;
+    if (abs(r - 0.21) < 0.012) alb = must;
+    float knit = sin(atan(q.y, q.x)*220.0)*sin(r*420.0);
+    alb *= 0.86 + 0.14*knit;
+    felt = 1.0;
+  } else if (mat == 5){
+    alb = srgb(vec3(0.86,0.60,0.66));
+    felt = 1.0;
+  } else if (mat == 6){
+    alb = srgb(vec3(0.72,0.14,0.13));
+    vec3 q = p - YARN_C;
+    float lines = sin(dot(q, normalize(vec3(1.0,0.6,0.3)))*600.0) * sin(dot(q, normalize(vec3(-0.4,1.0,0.7)))*520.0);
+    alb *= 0.75 + 0.25*lines;
+    felt = 1.0;
+  } else if (mat == 7){
+    alb = srgb(vec3(0.32,0.24,0.15)); spec = 0.9; shin = 80.0;
+  } else if (mat == 8){
+    alb = srgb(vec3(0.92,0.86,0.74));
+    vec3 q = p - LAMP_POS;
+    float inner = step(length(q.xz), 0.0);
+    emi = LAMP_COL*0.11*(0.8 + 0.2*fbm(p*60.0));
+    felt = 0.6;
+  } else if (mat == 9){
+    emi = LAMP_COL*4.0;
+    alb = vec3(0.0);
+  } else if (mat == 10){
+    int bid; dBulbs(p, bid);
+    emi = vec3(1.0, 0.70, 0.34)*9.0*bulbGlow(bid);
+    alb = vec3(0.0);
+  }
+
+  float isEye = 0.0;
+  if (isCat){
+    vec3 lb, lh; float dh, de;
+    vec3 hs; vec3 iris; float open = 1.0, slant = 0.0;
+    float dc;
+    if (mat == 20){ dc = catFufu(p, lb, lh, dh, de); hs = HS_FUFU; iris = srgb(vec3(0.74,0.72,0.36)); open = 0.95; }
+    else if (mat == 21){ dc = catMian(p, lb, lh, dh, de); hs = HS_MIAN; iris = srgb(vec3(0.86,0.62,0.22)); open = 0.95; lb *= 1.0; }
+    else if (mat == 22){ dc = catBubu(p, lb, lh, dh, de); hs = HS_BUBU; iris = srgb(vec3(0.88,0.52,0.16)); open = bubuOpen; slant = 0.22; }
+    else { dc = catJiji(p, lb, lh, dh, de); hs = HS_JIJI; iris = srgb(vec3(0.80,0.74,0.30)); }
+    bool head = dh < dc + 0.006;
+    vec3 fur;
+    if (mat == 20) fur = pattFufu(lb, lh, head);
+    else if (mat == 21) fur = pattMian(lb, lh, head);
+    else if (mat == 22) fur = pattBubu(lb, lh, head);
+    else fur = pattJiji(lh, head);
+    // nose
+    vec3 nq = lh - vec3(0.0, -hs.y*0.12, hs.z*1.02);
+    float noseM = smoothstep(0.0105, 0.0085, length(nq*vec3(1.0,1.3,1.0)));
+    vec3 noseC = (mat == 22) ? srgb(vec3(0.36,0.33,0.36)) : srgb(vec3(0.90,0.55,0.56));
+    // inner ear pink: front-facing upper region of the ear
+    float earZone;
+    if (mat == 20) earZone = innerEarMask(lh, hs, 0.044, 0.023, 0.32, -0.12);
+    else if (mat == 21) earZone = innerEarMask(lh, hs, 0.046, 0.023, 0.32, -0.12);
+    else if (mat == 22) earZone = innerEarMask(lh, hs, 0.030, 0.021, 0.62, -0.25);
+    else earZone = innerEarMask(lh, hs, 0.050, 0.024, 0.36, -0.10);
+    vec3 pink = (mat == 22) ? fur*0.9 + srgb(vec3(0.20,0.10,0.10)) : srgb(vec3(0.90,0.62,0.62));
+    alb = fur;
+    if (head){
+      alb = mix(alb, pink, earZone*0.9);
+      alb = mix(alb, noseC, noseM);
+      // mouth line under the nose
+      float mx = abs(lh.x);
+      float yn = lh.y + hs.y*0.12;           // relative to the nose centre
+      float my = (mat == 22) ? yn + 0.0105 + 30.0*mx*mx
+                             : yn + 0.0120 - 70.0*(mx - 0.0046)*(mx - 0.0046);
+      float mouth = smoothstep(0.0012, 0.0004, abs(my)) * step(mx, 0.0095) * step(0.04, lh.z);
+      float philt = smoothstep(0.0010, 0.0004, mx) * step(-0.0108, yn) * step(yn, -0.0052) * step(0.045, lh.z);
+      alb = mix(alb, alb*0.25, max(mouth, philt)*0.8);
+      if (mat == 23) alb = mix(alb, srgb(vec3(0.25,0.22,0.22)), sleepLines(lh, hs));
+    }
+    felt = 1.0;
+    float dw = sdWhiskers(lh, hs)*((mat == 21) ? 0.97 : (mat == 22) ? 1.06 : (mat == 23) ? 0.96 : 1.0);
+    if (dw < 0.0008){
+      alb = srgb(vec3(0.97,0.96,0.92)); felt = 0.0; isEye = 0.0;
+    } else if (de < 0.0012 && mat != 23){
+      float isLid; float g;
+      alb = eyeColor(lh, hs, iris, open, slant, (mat == 22) ? 1.6 : 1.25, fur, isLid, g);
+      isEye = g; felt = isLid;
+    }
+  }
+
+  // felt micro-normal
+  if (felt > 0.5){
+    float f = isCat ? 380.0 : 260.0;
+    float e = 0.35/f;
+    float n0 = vnoise(p*f);
+    vec3 g = vec3(vnoise((p+vec3(e,0,0))*f)-n0, vnoise((p+vec3(0,e,0))*f)-n0, vnoise((p+vec3(0,0,e))*f)-n0)/e;
+    g -= n*dot(g, n);
+    n = normalize(n - g*(isCat ? 0.00045 : 0.0004));
+    alb *= 0.94 + 0.10*vnoise(p*f*0.5);
+  }
+
+  float ao = (uDbgLight == 5.0) ? 1.0 : calcAO(p, n);
+  vec3 col = vec3(0.0);
+  // lamp
+  vec3 Lv = LAMP_POS - p; float Ld = length(Lv); vec3 L = Lv/Ld;
+  float ndl = dot(n, L);
+  float sh = 0.0;
+  if (ndl > -0.3){
+    vec3 Ls = normalize(LAMP_POS + randSphere(1.0)*0.06 - p);
+    sh = softShadow(p + n*0.004, Ls, 0.01, Ld - 0.2, 28.0);
+  }
+  if (uDbgLight == 3.0) sh = 0.0;
+  vec3 lampI = LAMP_COL*shadeTransmit(-L)/(Ld*Ld + 0.08);
+  float dif = (felt > 0.5) ? wrapD(ndl, 0.35) : max(ndl, 0.0);
+  col += alb*lampI*dif*sh;
+  vec3 H = normalize(L + V);
+  col += lampI*sh*spec*pow(max(dot(n,H),0.0), shin)*max(ndl,0.0);
+  // fire (off-screen, front right): the key light on the faces
+  vec3 Fv = FIRE_P - p; float Fd = length(Fv); vec3 F = Fv/Fd;
+  float fdl = dot(n, F);
+  if (fdl > -0.35 && uDbgLight != 2.0){
+    vec3 Fs = normalize(FIRE_P + randSphere(2.0)*vec3(0.34, 0.22, 0.34) - p);
+    float fsh = softShadow(p + n*0.004, Fs, 0.01, Fd - 0.3, 28.0);
+    vec3 fireI = FIRE_COL/(Fd*Fd + 0.3);
+    col += alb*fireI*((felt > 0.5) ? wrapD(fdl, 0.35) : max(fdl, 0.0))*fsh;
+    vec3 Hf = normalize(F + V);
+    col += fireI*fsh*spec*pow(max(dot(n,Hf),0.0), shin)*max(fdl,0.0);
+    if (felt > 0.5) col += pow(1.0 - max(dot(n, V), 0.0), 3.0)*alb*fireI*0.3*fsh*smoothstep(-0.2, 0.4, fdl);
+  }
+  // moon through the window
+  float wl = windowLit(p, 0.035);
+  float mdl = dot(n, MOON_DIR);
+  if (wl > 0.001 && mdl > -0.3 && uDbgLight != 4.0){
+    vec3 Ms = normalize(MOON_DIR + randSphere(3.0)*0.035);
+    float msh = softShadow(p + n*0.004, Ms, 0.01, 1.2, 28.0);
+    float md = (felt > 0.5) ? wrapD(mdl, 0.3) : max(mdl, 0.0);
+    col += alb*MOON_COL*md*msh*wl;
+    vec3 Hm = normalize(MOON_DIR + V);
+    col += MOON_COL*msh*wl*spec*pow(max(dot(n,Hm),0.0), shin)*max(mdl,0.0);
+  }
+  // fairy lights
+  col += alb*fairyLight(p, n);
+  // ambient: warm bounce from below, cool from the window side
+  vec3 amb = mix(srgb(vec3(0.34,0.24,0.16)), srgb(vec3(0.20,0.24,0.32)), n.y*0.5 + 0.5)*0.22;
+  amb += srgb(vec3(0.25,0.34,0.52))*0.10*max(-n.z, 0.0);
+  col += alb*amb*ao;
+  // felt sheen (fuzzy rim)
+  if (felt > 0.5){
+    float fr = pow(1.0 - max(dot(n, V), 0.0), 3.0);
+    col += fr*alb*(lampI*0.35*sh*smoothstep(-0.2, 0.4, ndl) + MOON_COL*0.55*wl*smoothstep(-0.3, 0.3, mdl) + amb*0.6);
+  }
+  // glossy eyes & nose: reflect window and lamp
+  if (isEye > 0.5 || (glossRef > 0.0)){
+    vec3 R = reflect(rd, n);
+    float fres = (isEye > 0.5) ? 0.06 + 0.94*pow(1.0 - max(dot(n,V),0.0), 5.0) : glossRef*pow(1.0 - max(dot(n,V),0.0), 3.0);
+    vec3 refl = vec3(0.0);
+    if (R.z < 0.0){
+      float tg = (GLASSZ - p.z)/R.z;
+      vec3 q = p + R*tg;
+      float inW = smoothstep(WIN.x+FRW, WIN.x+FRW+0.02, q.x)*smoothstep(WIN.z-FRW, WIN.z-FRW-0.02, q.x)*smoothstep(WIN.y+FRW, WIN.y+FRW+0.02, q.y)*smoothstep(WIN.w-FRW, WIN.w-FRW-0.02, q.y);
+      float mull = smoothstep(0.012, 0.02, abs(q.x - MX))*smoothstep(0.012, 0.02, abs(q.y - MY));
+      refl += srgb(vec3(0.55,0.68,0.92))*0.9*inW*mull;
+    }
+    float lampSpec = pow(max(dot(R, L), 0.0), (isEye > 0.5) ? 900.0 : 120.0);
+    refl += LAMP_COL*lampSpec*0.6*sh;
+    col += refl*((isEye > 0.5) ? 1.0 : fres) * ((isEye > 0.5) ? (0.25 + fres) : 1.0);
+    if (isEye > 0.5) col += vec3(0.0);
+  }
+  col += emi;
+  return col;
+}
+
+float hgPhase(float c, float g){ float g2=g*g; return (1.0-g2)/(4.0*PI*pow(1.0+g2-2.0*g*c, 1.5)); }
+
+vec3 volume(vec3 ro, vec3 rd, float tEnd){
+  vec3 acc = vec3(0.0);
+  if (uDbgLight == 1.0) return acc;
+  const int N = 28;
+  float jit = hash12(gl_FragCoord.xy*1.03 + vec2(uSeed*13.7, uSeed*3.1));
+  float dt = tEnd/float(N);
+  float cosT = dot(rd, MOON_DIR);
+  float ph = hgPhase(cosT, 0.45)*4.0*PI*0.55 + 0.45;
+  float sum = 0.0;
+  for (int i=0; i<N; i++){
+    float t = (float(i) + jit)*dt;
+    vec3 p = ro + rd*t;
+    if (p.z < GLASSZ) break;
+    float lit = windowLit(p, 0.02);
+    float dens = 0.6 + 0.8*vnoise(p*2.6 + vec3(0.0, -T*0.05, T*0.04));
+    sum += lit*dens*dt;
+  }
+  acc += MOON_COL*sum*0.0075*ph;
+  // lamp haze (analytic in-scattering of a point light)
+  vec3 Lp = LAMP_POS - vec3(0.0, 0.03, 0.0);
+  float tc = dot(Lp - ro, rd);
+  vec3 pc = ro + rd*tc;
+  float h = max(length(Lp - pc), 0.015);
+  float I = (atan((tEnd - tc)/h) - atan((0.0 - tc)/h))/h;
+  acc += LAMP_COL*I*0.0030;
+  // bloom around fairy bulbs
+  for (int i=0; i<NBULB; i++){
+    vec3 b = bulbPos(i);
+    float tb = clamp(dot(b - ro, rd), 0.0, tEnd + 0.05);
+    vec3 cp = ro + rd*tb;
+    float dd = length(b - cp);
+    acc += vec3(1.0,0.68,0.32)*bulbGlow(i)*(0.00075/(dd*dd + 0.0004) + 0.006*exp(-dd*30.0));
+  }
+  return acc;
+}
+
+vec3 render(vec3 ro, vec3 rd){
+  float t = 0.0;
+  bool hit = false, isOut = false;
+  for (int i=0; i<200; i++){
+    vec3 p = ro + rd*t;
+    if (p.z < WALLZ - WALLT - 0.015){ isOut = true; break; }
+    float d = map(p);
+    if (d < 0.00022*t + 0.00012){ hit = true; break; }
+    t += d*0.92;
+    if (t > 14.0) break;
+  }
+  vec3 col = vec3(0.0);
+  if (isOut){
+    float tg = (GLASSZ - ro.z)/rd.z;
+    vec3 pg = ro + rd*tg;
+    col = glassFx(outside(pg, rd), pg);
+    t = tg;
+  } else if (hit){
+    if (uDebug > 0.5){ int m; scene(ro+rd*t, m); return vec3(hash11(float(m)*3.1), hash11(float(m)*7.7), hash11(float(m)*1.9)); }
+    col = shadeHit(ro + rd*t, rd, t);
+  }
+  col += volume(ro, rd, t);
+  return col;
+}
+
+void main(){
+  setupAnim();
+  vec2 frag = gl_FragCoord.xy + uJitter;
+  vec2 uv = (2.0*frag - uRes)/uRes.y;
+  vec3 ww = normalize(uCamTar - uCamPos);
+  vec3 uu = normalize(cross(ww, vec3(0.0,1.0,0.0)));
+  vec3 vv = cross(uu, ww);
+  float fl = 1.0/tan(uFov*0.5);
+  vec3 rd0 = normalize(uv.x*uu + uv.y*vv + fl*ww);
+  vec3 fp = uCamPos + rd0*(uFocus/dot(rd0, ww));
+  vec2 lr = hash22(gl_FragCoord.xy*0.731 + vec2(uSeed*37.17, uSeed*11.31));
+  float r = sqrt(lr.x)*uAperture, a = lr.y*2.0*PI;
+  vec3 ro = uCamPos + (uu*cos(a) + vv*sin(a))*r;
+  vec3 rd = normalize(fp - ro);
+  vec3 col = render(ro, rd);
+  outColor = vec4(max(col, 0.0), 1.0);
+}
+</script>
+
+<script id="fs-post" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D uAcc;
+uniform float uInvN;
+uniform float uFrame;
+uniform vec2 uRes;
+float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  vec3 c = texture(uAcc, uv).rgb*uInvN;
+  c *= 1.15;
+  // gentle split-tone: cool shadows, warm highlights
+  float l = dot(c, vec3(0.2126,0.7152,0.0722));
+  c = mix(c*vec3(0.92,0.98,1.08), c*vec3(1.05,1.0,0.93), smoothstep(0.02, 0.5, l));
+  c = aces(c);
+  c = pow(c, vec3(1.0/2.2));
+  vec2 q = uv - 0.5;
+  c *= 1.0 - 0.55*dot(q, q)*1.4;
+  c += (hash12(gl_FragCoord.xy + uFrame*17.31) - 0.5)*0.022;
+  outColor = vec4(c, 1.0);
+}
+</script>
+
+<script>
+(() => {
+const P = new URLSearchParams(location.search);
+const RENDER = P.has('render');
+if (RENDER) document.body.classList.add('render');
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', {antialias:false, preserveDrawingBuffer:true, alpha:false, powerPreference:'high-performance'});
+if (!gl) { document.body.innerHTML = '<p style="color:#ccc;font:16px sans-serif;padding:24px">这个页面需要 WebGL2。</p>'; return; }
+const hasCBF = !!gl.getExtension('EXT_color_buffer_float');
+const hasFB = !!gl.getExtension('EXT_float_blend');
+
+const VS = `#version 300 es
+in vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`;
+function compile(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { const log = gl.getShaderInfoLog(s); console.error(log); window.SHADER_ERROR = log; throw new Error(log); }
+  return s;
+}
+function program(fsSrc){
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const log = gl.getProgramInfoLog(p); window.SHADER_ERROR = log; throw new Error(log); }
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
+  return {p, u};
+}
+const scene = program(document.getElementById('fs').textContent);
+const post = program(document.getElementById('fs-post').textContent);
+const vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+let W = 0, H = 0, acc = null, fbo = null;
+const fmt = (hasCBF && hasFB) ? [gl.RGBA32F, gl.FLOAT] : [gl.RGBA16F, gl.HALF_FLOAT];
+function resize(w, h){
+  if (w === W && h === H) return;
+  W = w; H = h; canvas.width = w; canvas.height = h;
+  if (acc) { gl.deleteTexture(acc); gl.deleteFramebuffer(fbo); }
+  acc = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, acc);
+  gl.texImage2D(gl.TEXTURE_2D, 0, fmt[0], w, h, 0, gl.RGBA, fmt[1], null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, acc, 0);
+}
+
+// ---- film camera ----
+const DUR = 16;
+const KEYS = [
+  [0.0,  [0.34, 0.84, -0.40], [ 0.06, 0.79, -0.98]],
+  [3.6,  [0.42, 0.85, -0.16], [ 0.04, 0.76, -0.96]],
+  [8.2,  [0.62, 0.76,  1.66], [-0.27, 0.42, -0.58]],
+  [12.0, [0.40, 0.40,  1.24], [ 0.06, 0.22,  0.05]],
+  [16.0, [0.27, 0.23,  0.96], [ 0.14, 0.155, 0.38]],
+];
+const FUFU_HEAD = [0.11, 0.79, -0.95], MIAN_HEAD = [-0.43, 0.22, -0.55], BUBU_HEAD = [0.15, 0.17, 0.40];
+const ease = x => x < 0 ? 0 : x > 1 ? 1 : x*x*(3 - 2*x);
+const lerp = (a, b, t) => a.map((v, i) => v + (b[i] - v)*t);
+function cr(p0, p1, p2, p3, t){ // catmull-rom
+  const t2 = t*t, t3 = t2*t;
+  return p1.map((_, i) => 0.5*((2*p1[i]) + (-p0[i] + p2[i])*t + (2*p0[i] - 5*p1[i] + 4*p2[i] - p3[i])*t2 + (-p0[i] + 3*p1[i] - 3*p2[i] + p3[i])*t3));
+}
+function filmCam(t){
+  t = Math.max(0, Math.min(DUR, t));
+  let k = 0; while (k < KEYS.length - 2 && t > KEYS[k+1][0]) k++;
+  const a = KEYS[Math.max(k-1,0)], b = KEYS[k], c = KEYS[k+1], d = KEYS[Math.min(k+2, KEYS.length-1)];
+  const u = (t - b[0])/(c[0] - b[0]);
+  const s = u*u*(3-2*u)*0.35 + u*0.65;
+  const pos = cr(a[1], b[1], c[1], d[1], s), tar = cr(a[2], b[2], c[2], d[2], s);
+  const fpt = t < 8.2 ? lerp(FUFU_HEAD, MIAN_HEAD, ease((t - 4.6)/3.6)) : lerp(MIAN_HEAD, BUBU_HEAD, ease((t - 8.6)/3.0));
+  return {pos, tar, fpt};
+}
+function focusDist(pos, tar, fpt){
+  const w = tar.map((v,i) => v - pos[i]); const l = Math.hypot(...w);
+  return w.reduce((s, v, i) => s + v/l*(fpt[i] - pos[i]), 0);
+}
+
+let cam = filmCam(0);
+let orbit = null; // {yaw, pitch, dist, center}
+const LWALL_X = -1.80, CEIL_Y = 2.45;  // match LWALLX and the ceiling in the shader
+function setUniforms(t, seed, jit, aperture){
+  gl.useProgram(scene.p);
+  gl.uniform2f(scene.u.uRes, W, H);
+  gl.uniform1f(scene.u.uTime, t);
+  gl.uniform3fv(scene.u.uCamPos, cam.pos);
+  gl.uniform3fv(scene.u.uCamTar, cam.tar);
+  gl.uniform1f(scene.u.uFov, 40*Math.PI/180);
+  gl.uniform1f(scene.u.uFocus, focusDist(cam.pos, cam.tar, cam.fpt));
+  gl.uniform1f(scene.u.uAperture, aperture);
+  gl.uniform1f(scene.u.uSeed, seed);
+  gl.uniform2f(scene.u.uJitter, jit[0], jit[1]);
+  gl.uniform1f(scene.u.uDebug, window.DEBUG ? 1 : 0);
+  if (scene.u.uDbgLight) gl.uniform1f(scene.u.uDbgLight, window.DBGL || 0);
+}
+function halton(i, b){ let f = 1, r = 0; while (i > 0) { f /= b; r += f*(i % b); i = Math.floor(i/b); } return r; }
+function drawSample(t, i, aperture){
+  setUniforms(t, i + 1, [halton(i+1,2) - 0.5, halton(i+1,3) - 0.5], aperture);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function present(n, frame){
+  gl.disable(gl.BLEND);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(post.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, acc);
+  gl.uniform1i(post.u.uAcc, 0);
+  gl.uniform1f(post.u.uInvN, 1/n);
+  gl.uniform1f(post.u.uFrame, frame);
+  gl.uniform2f(post.u.uRes, W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function clearAcc(){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
+}
+
+// offline render API used by tools/render.py
+window.FILM = {
+  DUR,
+  async renderAt(t, spp, w, h, type, quality, aperture){
+    resize(w, h);
+    cam = window.CAM_OVERRIDE ? {...window.CAM_OVERRIDE} : filmCam(t);
+    clearAcc();
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    for (let i = 0; i < spp; i++) {
+      drawSample(t, i, aperture ?? 0.011);
+      gl.flush();
+      if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
+    }
+    present(spp, Math.round(t*30));
+    gl.finish();
+    return canvas.toDataURL(type || 'image/png', quality || 0.95);
+  }
+};
+const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+window.FILM_READY = Promise.resolve(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'unknown');
+
+if (RENDER) return;
+
+// ---- interactive ----
+let scale = Math.min(window.devicePixelRatio || 1, 1.5)*0.75;
+let t0 = performance.now(), frames = 0, lastAdapt = performance.now(), accN = 0;
+let dragging = false, lx = 0, ly = 0;
+function fitSize(){ resize(Math.round(innerWidth*scale), Math.round(innerHeight*scale)); accN = 0; }
+addEventListener('resize', fitSize); fitSize();
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); canvas.style.cursor = 'grabbing';
+  if (!orbit) {
+    // orbit the middle of the room; start no closer than a full-room view
+    const c = [-0.10, 0.40, -0.25];
+    const d = cam.pos.map((v,i) => v - c[i]), L = Math.hypot(...d);
+    orbit = {center: c, dist: Math.max(L, 1.7), yaw: Math.atan2(d[0], d[2]), pitch: Math.min(Math.max(Math.asin(d[1]/L), 0.05), 0.6)};
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  orbit.yaw -= (e.clientX - lx)*0.005; orbit.pitch += (e.clientY - ly)*0.004;
+  orbit.yaw = Math.max(-1.1, Math.min(1.1, orbit.yaw));
+  orbit.pitch = Math.max(0.02, Math.min(0.75, orbit.pitch));
+  lx = e.clientX; ly = e.clientY; accN = 0;
+});
+addEventListener('pointerup', () => { dragging = false; canvas.style.cursor = 'grab'; });
+canvas.addEventListener('wheel', e => { if (orbit) { orbit.dist = Math.max(0.9, Math.min(3.0, orbit.dist*(1 + e.deltaY*0.001))); accN = 0; } e.preventDefault(); }, {passive:false});
+canvas.addEventListener('dblclick', () => { orbit = null; t0 = performance.now(); });
+function loop(now){
+  const t = ((now - t0)/1000) % DUR;
+  if (orbit) {
+    const {center: c, dist, yaw, pitch} = orbit;
+    const pos = [c[0] + dist*Math.sin(yaw)*Math.cos(pitch), c[1] + dist*Math.sin(pitch), c[2] + dist*Math.cos(yaw)*Math.cos(pitch)];
+    pos[0] = Math.max(pos[0], LWALL_X + 0.15); pos[1] = Math.min(pos[1], CEIL_Y - 0.2);  // stay inside the room
+    cam = {pos, tar: c, fpt: c};
+  } else cam = filmCam(t);
+  // temporal blend: keep a running average of the last few frames
+  if (accN > 6) { accN = 6; }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  if (accN === 0) { gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); }
+  else { gl.enable(gl.BLEND); gl.blendColor(0,0,0,(accN)/(accN+1)); gl.blendFunc(gl.ONE, gl.ONE); }
+  // simple approach: render one sample into the accumulator with decay via constant blend
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA, gl.ONE, gl.ZERO);
+  gl.blendColor(0, 0, 0, accN === 0 ? 1 : 0.35);
+  drawSample(t, frames % 64, 0.004);
+  present(1, frames);
+  accN++; frames++;
+  if (now - lastAdapt > 1500) {
+    const fps = frames/((now - lastAdapt)/1000);
+    if (fps < 24 && scale > 0.35) { scale *= 0.85; fitSize(); }
+    else if (fps > 55 && scale < Math.min(devicePixelRatio || 1, 1.5)) { scale = Math.min(scale*1.1, 1.5); fitSize(); }
+    lastAdapt = now; frames = 0;
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

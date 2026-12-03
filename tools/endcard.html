@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>end card</title>
+<style>html,body{margin:0;background:#070a12}canvas{display:block}</style></head>
+<body>
+<canvas id="c" width="1080" height="1080"></canvas>
+<script>
+// Renders the closing card: the whole index.html as a wall of code, with one caption on top.
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const W = 1080, H = 1080;
+let LINES = [], BYTES = 0;
+const KW = /\b(float|vec2|vec3|vec4|mat2|int|bool|return|for|if|else|const|uniform|out|in|void|smoothstep|mix|normalize|length|dot|cross|clamp|max|min|sin|cos|pow|abs|floor|fract|step|function|let|const|await|async)\b/g;
+function tokens(line){
+  // split a line into [text, colour] runs: comments grey, numbers amber, keywords blue, rest slate
+  if (/^\s*(\/\/|#)/.test(line)) return [[line, '#4f5a6e']];
+  const out = []; let last = 0;
+  const re = /(\/\/.*$)|(\b\d+\.?\d*\b)|\b(float|vec2|vec3|vec4|mat2|int|bool|return|for|if|else|const|uniform|void|smoothstep|mix|normalize|length|dot|cross|clamp|max|min|sin|cos|pow|abs|floor|fract|step|function|let|await|async)\b/g;
+  let m;
+  while ((m = re.exec(line))) {
+    if (m.index > last) out.push([line.slice(last, m.index), '#8a97ad']);
+    out.push([m[0], m[1] ? '#4f5a6e' : m[2] ? '#d9a35b' : '#6fa3d8']);
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) out.push([line.slice(last), '#8a97ad']);
+  return out;
+}
+async function load(){
+  const src = await (await fetch('../index.html')).text();
+  BYTES = new TextEncoder().encode(src).length;
+  LINES = src.split('\n').map(l => l.replace(/\t/g, '  '));
+}
+function draw(t){
+  g.setTransform(1,0,0,1,0,0);
+  g.fillStyle = '#070a12'; g.fillRect(0, 0, W, H);
+  const cols = 5, per = Math.ceil(LINES.length/cols);
+  const lh = (H - 40)/per, fs = Math.max(lh*0.95, 3);
+  const z = 1.10 - 0.10*Math.min(t/3.0, 1);           // slow zoom out
+  g.setTransform(z, 0, 0, z, W*(1 - z)/2, H*(1 - z)/2);
+  const codeA = Math.min(t/0.45, 1);
+  g.globalAlpha = 0.78*codeA;
+  g.font = `${fs}px Menlo, monospace`;
+  g.textBaseline = 'top';
+  const cw = (W - 40)/cols;
+  for (let c = 0; c < cols; c++) {
+    g.save();
+    g.beginPath(); g.rect(20 + c*cw, 0, cw - 10, H); g.clip();
+    for (let i = 0; i < per; i++) {
+      const line = LINES[c*per + i]; if (line === undefined) break;
+      let x = 20 + c*cw;
+      for (const [txt, col] of tokens(line)) { g.fillStyle = col; g.fillText(txt, x, 20 + i*lh); x += g.measureText(txt).width; if (x > 20 + (c+1)*cw) break; }
+    }
+    g.restore();
+  }
+  g.setTransform(1,0,0,1,0,0);
+  // caption
+  const a = Math.max(0, Math.min((t - 0.55)/0.45, 1));
+  g.globalAlpha = a;
+  const grd = g.createLinearGradient(0, H*0.36, 0, H*0.64);
+  grd.addColorStop(0, 'rgba(7,10,18,0)'); grd.addColorStop(0.25, 'rgba(7,10,18,0.88)');
+  grd.addColorStop(0.75, 'rgba(7,10,18,0.88)'); grd.addColorStop(1, 'rgba(7,10,18,0)');
+  g.fillStyle = grd; g.fillRect(0, H*0.36, W, H*0.28);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = '#f3ede2';
+  g.font = '600 50px "PingFang SC", "Hiragino Sans GB", sans-serif';
+  g.fillText('上面每一帧，都是这个文件算出来的', W/2, H*0.465);
+  g.fillStyle = '#c7cfdc';
+  g.font = '400 30px "PingFang SC", "Hiragino Sans GB", sans-serif';
+  g.fillText(`1 个 HTML · ${Math.round(BYTES/1024)} KB · 0 张图片 · 0 个 3D 模型`, W/2, H*0.545);
+  g.globalAlpha = 1; g.textAlign = 'left';
+  return cv.toDataURL('image/jpeg', 0.95);
+}
+window.CARD = { draw };
+window.CARD_READY = load().then(() => ({lines: LINES.length, bytes: BYTES}));
+</script>
+</body>
+</html>
